@@ -36,11 +36,17 @@ from pathlib import Path
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-ROOT       = Path(__file__).parent.parent          # frankl-project/
-ENV_DIR    = Path(__file__).parent                 # frankl_proof_env/
-IDEAS_FILE = ENV_DIR / "ideas.md"
-RESULTS    = ENV_DIR / "results"
+ROOT            = Path(__file__).parent.parent          # frankl-project/
+ENV_DIR         = Path(__file__).parent                 # frankl_proof_env/
+IDEAS_FILE      = ENV_DIR / "ideas.md"
+MILESTONES_FILE = ENV_DIR / "milestones.md"
+RESULTS         = ENV_DIR / "results"
 RESULTS.mkdir(exist_ok=True)
+
+# ── LLM backend (set by main()) ────────────────────────────────────────────────
+_LLM_BACKEND = "ollama"   # "ollama" | "claude"
+_OLLAMA_MODEL = "llama3.2:3b"
+_CLAUDE_MODEL = "claude-opus-4-6"
 
 sys.path.insert(0, str(ROOT))
 from rl_env import FranklEnv, RULES, N_RULES, phi_scores, all_subsets, \
@@ -78,61 +84,128 @@ def append_to_ideas(section: str, content: str):
 _round_counter = 0
 
 
+# ── LLM call abstraction ───────────────────────────────────────────────────────
+
+def _llm_call(prompt: str, temperature: float = 0.8) -> str:
+    """Call the configured LLM backend and return the response text."""
+    if _LLM_BACKEND == "claude":
+        try:
+            import anthropic
+            client = anthropic.Anthropic()   # reads ANTHROPIC_API_KEY from env
+            msg = client.messages.create(
+                model=_CLAUDE_MODEL,
+                max_tokens=2048,
+                temperature=temperature,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return msg.content[0].text
+        except Exception as e:
+            return f"# Claude API error: {e}\n"
+    else:
+        try:
+            import requests, re
+            resp = requests.post("http://localhost:11434/api/chat", json={
+                "model": _OLLAMA_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False, "options": {"temperature": temperature},
+            }, timeout=120)
+            return resp.json()["message"]["content"]
+        except Exception as e:
+            return f"# Ollama error: {e}\n"
+
+
+def read_milestones() -> str:
+    """Read milestones.md, return empty string if missing."""
+    if MILESTONES_FILE.exists():
+        with open(MILESTONES_FILE, "r") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            text = f.read()
+            fcntl.flock(f, fcntl.LOCK_UN)
+        return text
+    return ""
+
+def advance_milestone(milestone_id: str, new_status: str, note: str):
+    """Update a milestone's status and append a progress note (cross-process safe)."""
+    if not MILESTONES_FILE.exists():
+        return
+    with _ideas_lock:
+        with open(MILESTONES_FILE, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            text = f.read()
+            # Update status line
+            import re
+            text = re.sub(
+                rf"(### {milestone_id} [^\n]*\n.*?\*\*Status:\*\*) [^\n]+",
+                rf"\1 {new_status}",
+                text, flags=re.DOTALL, count=1,
+            )
+            # Append note under progress notes section for this milestone
+            marker = f"<!-- Agents append progress here -->"
+            # Find the right marker (after this milestone header)
+            idx = text.find(f"### {milestone_id} ")
+            if idx >= 0:
+                marker_pos = text.find(marker, idx)
+                if marker_pos >= 0:
+                    ts = datetime.now().strftime("%Y-%m-%d")
+                    insert = f"- {ts} (Round {_round_counter}): {note}\n"
+                    text = text[:marker_pos] + insert + text[marker_pos:]
+            # Update milestone log table
+            log_line = f"| {datetime.now().strftime('%Y-%m-%d')} | Orchestrator R{_round_counter} | {milestone_id} | {new_status}: {note[:60]} |\n"
+            text = text.rstrip() + "\n" + log_line
+            f.seek(0); f.write(text); f.truncate()
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 # ── Role: Generator ────────────────────────────────────────────────────────────
 
-def generator_agent(ideas_context: str) -> dict:
+def generator_agent(ideas_context: str, milestones_context: str) -> dict:
     """
-    Proposes new B-selection rule ideas by reasoning about failures.
-    Uses Ollama LLM to generate candidate rules as Python functions.
+    Proposes new B-selection rule ideas by reasoning about failures and open milestones.
     """
-    # Extract recent counterexamples from ideas
     lines = [l for l in ideas_context.split('\n') if 'counterexample' in l.lower()
              or 'fails' in l.lower() or 'breaks' in l.lower()]
     failure_context = '\n'.join(lines[-10:]) if lines else "No failures recorded yet."
+
+    # Summarise open milestones so the generator targets the right gaps
+    open_ms = [l.strip() for l in milestones_context.split('\n')
+               if 'OPEN' in l or 'IN_PROGRESS' in l]
+    ms_summary = '\n'.join(open_ms[:8]) if open_ms else "No milestone data."
 
     prompt = f"""You are a mathematician working on Frankl's union-closed sets conjecture.
 
 GOAL: Find a function B(A, F, x) such that for every nontrivial union-closed family F
 and element x, the map φ(A) = A ∪ B(A, F^+) is injective on F^- = {{A ∈ F : x ∉ A}}.
 
-KNOWN:
-- union_closest (pick B ∈ F^+ with smallest |A△B|): 96.2% success, NOT universal
-- union_superset_pref (pick smallest B ∈ F^+ with B⊇A): 91.6% success
-- These fail on some tight cases: {{∅, A, [n]\\A, [n]}}
+OPEN PROOF MILESTONES (target these gaps):
+{ms_summary}
 
-RECENT FAILURES:
+KNOWN RULES AND SUCCESS RATES:
+- union_closest (pick B ∈ F^+ with smallest |A△B|): 96.2% — not universal
+- union_superset_pref (pick smallest B ∈ F^+ with B⊇A): 91.6%
+- Tight-case failures: families of the form {{∅, A, [n]\\A, [n]}} (symmetric, all elements equal frequency)
+
+RECENT FAILURE PATTERNS:
 {failure_context}
 
-TASK: Propose 2-3 new B-selection rules as Python functions. Think about:
-- Combining overlap AND size signals
-- Using set-theoretic structure (symmetric difference, intersection patterns)
-- Adaptive rules that check injectivity and fall back
-- Rules inspired by the tight-case structure
+TASK: Propose 2-3 new B-selection rules as Python functions. Focus on:
+- Rules that provably handle the tight cases {{∅, A, [n]\\A, [n]}}
+- Adaptive rules that detect when union_closest will collide and choose differently
+- Rules with a clean mathematical invariant (easier to prove injective)
 
-Return ONLY valid Python code defining functions named rule_candidate_1, rule_candidate_2, etc.
-Each function signature: def rule_candidateN(A: frozenset, F_good: list, x: int) -> frozenset
+Return ONLY valid Python code with functions named rule_candidate_1, rule_candidate_2, etc.
+Signature: def rule_candidateN(A: frozenset, F_good: list, x: int) -> frozenset
 
 Example:
 def rule_candidate_1(A, F_good, x):
-    # Pick B minimising |A△B| but breaking ties by preferring B⊇A
     scored = [(len(A.symmetric_difference(b)), -len(A & b), b) for b in F_good]
     return min(scored)[2]
 """
 
-    try:
-        import requests
-        resp = requests.post("http://localhost:11434/api/chat", json={
-            "model": "llama3.2:3b",
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": False, "options": {"temperature": 0.8},
-        }, timeout=120)
-        code = resp.json()["message"]["content"]
-        # Extract python code blocks
-        import re
-        blocks = re.findall(r'```python\n(.*?)```', code, re.DOTALL)
-        raw_code = '\n'.join(blocks) if blocks else code
-    except Exception as e:
-        raw_code = f"# Generator failed: {e}\n"
+    raw_code = _llm_call(prompt, temperature=0.8)
+    import re
+    blocks = re.findall(r'```python\n(.*?)```', raw_code, re.DOTALL)
+    if blocks:
+        raw_code = '\n'.join(blocks)
 
     return {"role": "generator", "code": raw_code, "timestamp": datetime.now().isoformat()}
 
@@ -270,51 +343,61 @@ def adversary_agent(tester_output: dict, n_per_rule: int = 500) -> dict:
 
 # ── Role: Prover ───────────────────────────────────────────────────────────────
 
-def prover_agent(tester_output: dict, ideas_context: str) -> dict:
+def prover_agent(tester_output: dict, ideas_context: str, milestones_context: str) -> dict:
     """
-    For rules with high success rates, generates natural-language proof sketches
-    and attempts to identify why the rule works (or fails).
-
-    In a full setup this would call LeanProofEnv + MCTSProver.
-    Currently generates structured proof attempts as text.
+    For rules with high success rates, asks the LLM for a proof sketch and
+    checks whether any open milestone can be marked as progressed.
     """
     results = tester_output.get("results", {})
     proof_attempts = {}
+    milestone_advances = []
 
     for rule_name, stats in results.items():
         rate = stats.get("success_rate", 0)
         failures = stats.get("failure_examples", [])
 
-        if rate >= 0.95:
-            # High success — attempt proof sketch
-            attempt = f"""
-Rule: {rule_name}  (success rate: {rate:.1%})
+        if rate < 0.90:
+            proof_attempts[rule_name] = f"Rule {rule_name} failed too often ({rate:.1%}) — skipped."
+            continue
 
-PROOF SKETCH ATTEMPT:
-Claim: For every nontrivial union-closed F and element x,
-the map φ(A) = A ∪ B(A) defined by {rule_name} is injective on F^-.
+        prompt = f"""You are a mathematician working on Frankl's union-closed sets conjecture.
 
-Suppose φ(A) = φ(A') for A ≠ A' ∈ F^-.
-Then A ∪ B(A) = A' ∪ B(A').
+A B-selection rule called `{rule_name}` achieved {rate:.1%} success rate on random union-closed families.
+The rule maps each A ∈ F^- to some B ∈ F^+ and we want φ(A) = A ∪ B(A) to be injective on F^-.
 
-For union_closest: B(A) = argmin_{{B ∈ F^+}} |A △ B|.
-If A ∪ B(A) = A' ∪ B(A'), then since B(A) minimises symmetric difference with A,
-any element in B(A) but not in A must also be in A'.
-This means A' ⊇ A ∩ B(A)... [collision analysis incomplete]
+OPEN MILESTONES:
+{milestones_context[:1500]}
 
-OBSERVED FAILURE PATTERN:
-{json.dumps(failures, indent=2) if failures else "No failures in test set."}
+OBSERVED FAILURES (families where rule didn't work for ANY element):
+{json.dumps(failures, indent=2) if failures else "None in this sample."}
 
-STATUS: Partial sketch. Key gap — collision analysis for the symmetric difference minimiser.
-TODO: Check if injectivity holds when |A| = |A'| (same-size sets).
-"""
-        else:
-            attempt = f"Rule {rule_name} failed too often ({rate:.1%}) — not attempting proof."
+TASK:
+1. Write a concise proof sketch for why φ is injective (or identify the key obstacle).
+2. Suppose φ(A) = φ(A') with A ≠ A'. Derive a contradiction or explain why none exists.
+3. State which milestone (M2/M3/M4/M5) this rule makes progress on, if any.
+4. If you believe a milestone is now PROVED, say "ADVANCE: <milestone_id> PROVED" on its own line.
+   If it's blocked, say "ADVANCE: <milestone_id> BLOCKED: <reason>".
 
-        proof_attempts[rule_name] = attempt
+Be mathematically precise. Use set notation. Keep it under 300 words."""
 
-    return {"role": "prover", "proof_attempts": proof_attempts,
-            "timestamp": datetime.now().isoformat()}
+        sketch = _llm_call(prompt, temperature=0.3)
+
+        # Parse any milestone advances the LLM declared
+        import re
+        for m in re.finditer(r'ADVANCE:\s*(M\w+)\s+(PROVED|BLOCKED[^\n]*)', sketch):
+            ms_id, ms_status = m.group(1), m.group(2).strip()
+            note = f"{rule_name} at {rate:.1%} — {sketch[:120].replace(chr(10),' ')}"
+            advance_milestone(ms_id, ms_status, note)
+            milestone_advances.append({"milestone": ms_id, "status": ms_status})
+
+        proof_attempts[rule_name] = sketch
+
+    return {
+        "role": "prover",
+        "proof_attempts": proof_attempts,
+        "milestone_advances": milestone_advances,
+        "timestamp": datetime.now().isoformat(),
+    }
 
 
 # ── Orchestrator ───────────────────────────────────────────────────────────────
@@ -361,10 +444,11 @@ def run_round(round_num: int) -> dict:
     print(f"Round {round_num} starting — {datetime.now().strftime('%H:%M:%S')}")
     print(f"{'='*60}")
 
-    ideas = read_ideas()
+    ideas      = read_ideas()
+    milestones = read_milestones()
 
     print("[1/4] Generator proposing new rules...")
-    gen_out  = generator_agent(ideas)
+    gen_out  = generator_agent(ideas, milestones)
 
     print("[2/4] Tester evaluating rules...")
     test_out = tester_agent(gen_out)
@@ -373,7 +457,7 @@ def run_round(round_num: int) -> dict:
     adv_out  = adversary_agent(test_out)
 
     print("[4/4] Prover sketching proofs...")
-    prov_out = prover_agent(test_out, ideas)
+    prov_out = prover_agent(test_out, ideas, milestones)
 
     distill_round(gen_out, test_out, adv_out, prov_out, round_num)
     return {"gen": gen_out, "test": test_out, "adv": adv_out, "prov": prov_out}
@@ -387,10 +471,22 @@ def main():
                         help="Number of parallel workers (each runs --rounds rounds)")
     parser.add_argument("--roles",     default="all",
                         help="Comma-separated roles to run: generator,tester,adversary,prover")
+    parser.add_argument("--backend",   choices=["ollama", "claude"], default="ollama",
+                        help="LLM backend: 'ollama' (local) or 'claude' (Anthropic API)")
+    parser.add_argument("--model",     default=None,
+                        help="Override model name (e.g. claude-sonnet-4-6, llama3.2:3b)")
     parser.add_argument("--dry-run",   action="store_true")
     parser.add_argument("--delay",     type=int,   default=5,
                         help="Seconds between rounds (per worker)")
     args = parser.parse_args()
+
+    global _LLM_BACKEND, _CLAUDE_MODEL, _OLLAMA_MODEL
+    _LLM_BACKEND = args.backend
+    if args.model:
+        if args.backend == "claude":
+            _CLAUDE_MODEL = args.model
+        else:
+            _OLLAMA_MODEL = args.model
 
     if args.dry_run:
         print("Dry run — would run roles:", args.roles)
@@ -400,6 +496,8 @@ def main():
         return
 
     print("Frankl Proof Search Orchestrator")
+    model_name = (_CLAUDE_MODEL if _LLM_BACKEND == "claude" else _OLLAMA_MODEL)
+    print(f"Backend: {_LLM_BACKEND} ({model_name})")
     print(f"Workers: {args.workers}  |  Rounds/worker: {args.rounds or '∞'}  |  Roles: {args.roles}")
     print(f"Shared memory: {IDEAS_FILE}")
     print()

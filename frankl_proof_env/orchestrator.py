@@ -28,7 +28,9 @@ import os
 import sys
 import time
 import threading
+import fcntl
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -51,19 +53,27 @@ import random, numpy as np
 _ideas_lock = threading.Lock()
 
 def read_ideas() -> str:
-    with _ideas_lock:
-        return IDEAS_FILE.read_text()
+    with open(IDEAS_FILE, "r") as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        text = f.read()
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return text
 
 def append_to_ideas(section: str, content: str):
-    """Append content under a section header in ideas.md."""
-    with _ideas_lock:
-        text = IDEAS_FILE.read_text()
-        marker = f"<!-- {section} -->"
-        if marker in text:
-            text = text.replace(marker, f"{content}\n\n{marker}")
-        else:
-            text += f"\n\n### {section} (round {_round_counter})\n{content}\n"
-        IDEAS_FILE.write_text(text)
+    """Append content under a section header in ideas.md (safe across processes)."""
+    with _ideas_lock:                          # thread-level first
+        with open(IDEAS_FILE, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)     # then file-level (cross-process)
+            text = f.read()
+            marker = f"<!-- {section} -->"
+            if marker in text:
+                text = text.replace(marker, f"{content}\n\n{marker}")
+            else:
+                text += f"\n\n### {section} (round {_round_counter})\n{content}\n"
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 _round_counter = 0
 
@@ -372,43 +382,70 @@ def run_round(round_num: int) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds",    type=int,   default=0,
-                        help="Number of rounds (0 = run indefinitely)")
+                        help="Number of rounds per worker (0 = run indefinitely)")
+    parser.add_argument("--workers",   type=int,   default=1,
+                        help="Number of parallel workers (each runs --rounds rounds)")
     parser.add_argument("--roles",     default="all",
                         help="Comma-separated roles to run: generator,tester,adversary,prover")
     parser.add_argument("--dry-run",   action="store_true")
     parser.add_argument("--delay",     type=int,   default=5,
-                        help="Seconds between rounds")
+                        help="Seconds between rounds (per worker)")
     args = parser.parse_args()
 
     if args.dry_run:
         print("Dry run — would run roles:", args.roles)
+        print(f"Workers: {args.workers}  |  Rounds per worker: {args.rounds or '∞'}")
         print("Ideas file:", IDEAS_FILE)
         print("Results dir:", RESULTS)
         return
 
     print("Frankl Proof Search Orchestrator")
-    print(f"Roles: {args.roles}  |  Max rounds: {args.rounds or '∞'}")
+    print(f"Workers: {args.workers}  |  Rounds/worker: {args.rounds or '∞'}  |  Roles: {args.roles}")
     print(f"Shared memory: {IDEAS_FILE}")
     print()
 
-    round_num = 1
-    try:
-        while True:
-            run_round(round_num)
-            round_num += 1
+    # Each worker gets its own offset so round numbers don't collide.
+    # Worker k starts at round k*1000+1 (plenty of headroom).
+    def worker_loop(worker_id: int):
+        base = worker_id * 1000
+        round_num = base + 1
+        try:
+            while True:
+                run_round(round_num)
+                round_num += 1
 
-            if args.rounds and round_num > args.rounds:
-                print(f"\nCompleted {args.rounds} rounds.")
-                break
+                if args.rounds and (round_num - base) > args.rounds:
+                    print(f"\n[Worker {worker_id}] Completed {args.rounds} rounds.")
+                    break
 
-            if args.delay:
-                print(f"\nPausing {args.delay}s before next round...")
-                time.sleep(args.delay)
+                if args.delay:
+                    time.sleep(args.delay)
 
-    except KeyboardInterrupt:
-        print(f"\n\nStopped after {round_num - 1} rounds.")
-        print(f"Results saved to {RESULTS}/")
-        print(f"Ideas log: {IDEAS_FILE}")
+        except KeyboardInterrupt:
+            pass
+        return round_num - base - 1  # rounds completed
+
+    if args.workers == 1:
+        # Simple sequential path (original behaviour)
+        try:
+            worker_loop(0)
+        except KeyboardInterrupt:
+            pass
+    else:
+        print(f"Starting {args.workers} parallel workers...\n")
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futs = {pool.submit(worker_loop, wid): wid
+                    for wid in range(args.workers)}
+            try:
+                for fut in as_completed(futs):
+                    wid = futs[fut]
+                    n   = fut.result()
+                    print(f"[Worker {wid}] finished — {n} rounds.")
+            except KeyboardInterrupt:
+                print("\nInterrupt received — waiting for workers to finish current round...")
+
+    print(f"\nResults saved to {RESULTS}/")
+    print(f"Ideas log: {IDEAS_FILE}")
 
 
 if __name__ == "__main__":

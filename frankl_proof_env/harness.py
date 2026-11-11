@@ -503,8 +503,21 @@ def run_session(
                if msg.tool_calls else {}),
         })
 
-        # No tool calls at all → model is done reasoning
+        # No tool calls — either done or model drifted into prose without acting
         if not tool_calls_to_run:
+            # If we're less than halfway through turns, nudge it to keep working
+            if turn < max_turns // 2:
+                print("\n[Nudging model to continue using tools...]")
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Good analysis. Now take the next concrete action: "
+                        "propose a specific rule and test it with test_rule, "
+                        "or use check_family on one of the failure families. "
+                        "Use a [TOOL_REQUEST] block."
+                    ),
+                })
+                continue
             print("\n[Session complete — no more tool calls]")
             break
 

@@ -384,7 +384,12 @@ update the shared milestone chain, and record findings. Work methodically:
 
 Be rigorous: do not advance a milestone unless you have both empirical evidence AND a \
 mathematical argument. A 100% rate on 500 episodes is necessary but not sufficient — \
-write out why the rule is injective before claiming PROVED."""
+write out why the rule is injective before claiming PROVED.
+
+To call a tool, output a JSON block in this exact format (one per tool call):
+[TOOL_REQUEST]
+{"name": "tool_name", "arguments": {"param": "value"}}
+[END_TOOL_REQUEST]"""
 
 
 # ── Main session loop (OpenAI-compatible: DeepSeek / local vLLM) ───────────────
@@ -433,38 +438,87 @@ def run_session(
         )
 
         msg = response.choices[0].message
-        # Add raw assistant message to history
-        messages.append(msg.to_dict() if hasattr(msg, "to_dict") else {
+        content_text = msg.content or ""
+
+        # Strip <think>...</think> blocks (DeepSeek R1 reasoning traces)
+        visible_text = re.sub(r'<think>.*?</think>', '', content_text, flags=re.DOTALL).strip()
+        if visible_text:
+            print(f"\n[Model] {visible_text[:600]}")
+
+        # ── Resolve tool calls ─────────────────────────────────────────────────
+        # Priority 1: native OpenAI tool_calls field (proper function-calling models)
+        # Priority 2: text fallback for models that write [TOOL_REQUEST]{...}[END_TOOL_REQUEST]
+        #             or ```json\n{"name":...,"arguments":...}\n``` style blocks
+
+        tool_calls_to_run: list[dict] = []   # list of {"id", "name", "args"}
+
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+                tool_calls_to_run.append({
+                    "id": tc.id, "name": tc.function.name, "args": args})
+        else:
+            # Text fallback: parse tool calls embedded in prose
+            # Supports patterns:
+            #   [TOOL_REQUEST]\n{"name": "foo", "arguments": {...}}\n[END_TOOL_REQUEST]
+            #   {"name": "foo", "arguments": {...}}
+            patterns = [
+                r'\[TOOL_REQUEST\]\s*(\{.*?\})\s*\[END_TOOL_REQUEST\]',
+                r'```(?:json)?\s*(\{"name"\s*:.*?\})\s*```',
+                r'(\{"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{.*?\}\s*\})',
+            ]
+            found: list[dict] = []
+            for pat in patterns:
+                for m in re.finditer(pat, content_text, re.DOTALL):
+                    try:
+                        obj = json.loads(m.group(1))
+                        if "name" in obj:
+                            found.append(obj)
+                    except json.JSONDecodeError:
+                        pass
+                if found:
+                    break
+
+            for i, obj in enumerate(found):
+                args = obj.get("arguments", obj.get("args", obj.get("input", {})))
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                tool_calls_to_run.append({
+                    "id": f"fallback_{turn}_{i}",
+                    "name": obj["name"],
+                    "args": args,
+                })
+
+        # Add assistant message to history (with or without native tool_calls)
+        messages.append({
             "role": "assistant",
-            "content": msg.content,
-            "tool_calls": [tc.model_dump() for tc in (msg.tool_calls or [])],
+            "content": content_text,
+            **({"tool_calls": [tc.model_dump() for tc in msg.tool_calls]}
+               if msg.tool_calls else {}),
         })
 
-        finish = response.choices[0].finish_reason
-
-        # No tool calls — model is done
-        if not msg.tool_calls:
-            if msg.content:
-                print(f"\n[DeepSeek] {msg.content}")
-            print("\n[Session complete]")
+        # No tool calls at all → model is done reasoning
+        if not tool_calls_to_run:
+            print("\n[Session complete — no more tool calls]")
             break
 
-        # Execute each tool call and feed results back
-        for tc in msg.tool_calls:
-            fn_name = tc.function.name
-            try:
-                fn_args = json.loads(tc.function.arguments)
-            except json.JSONDecodeError:
-                fn_args = {}
-
-            print(f"\n[Tool] {fn_name}({json.dumps({k: str(v)[:100] for k, v in fn_args.items()})})")
-            result = dispatch_tool(fn_name, fn_args)
+        # Execute tool calls and feed results back
+        for tc in tool_calls_to_run:
+            print(f"\n[Tool] {tc['name']}({json.dumps({k: str(v)[:100] for k,v in tc['args'].items()})})")
+            result = dispatch_tool(tc["name"], tc["args"])
             result_str = json.dumps(result, indent=2) if not isinstance(result, str) else result
             print(f"[Result] {result_str[:400]}{'...' if len(result_str) > 400 else ''}")
 
+            # OpenAI role "tool" requires a tool_call_id — use fallback id if needed
             messages.append({
                 "role": "tool",
-                "tool_call_id": tc.id,
+                "tool_call_id": tc["id"],
                 "content": result_str,
             })
 

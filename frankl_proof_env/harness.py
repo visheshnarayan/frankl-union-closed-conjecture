@@ -25,8 +25,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import anthropic
-
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
 ROOT            = Path(__file__).parent.parent
@@ -239,88 +237,106 @@ def tool_append_idea(section: str, content: str) -> str:
     return f"Appended to section '{section}'."
 
 
-# ── Tool definitions for the Anthropic API ────────────────────────────────────
+# ── Tool definitions (OpenAI/DeepSeek tool-use format) ────────────────────────
+# DeepSeek's API is OpenAI-compatible: tools use {"type":"function","function":{...}}
 
 TOOLS: list[dict] = [
     {
-        "name": "test_rule",
-        "description": (
-            "Test a Python B-selection rule on random union-closed families. "
-            "Returns exact success rate and up to 5 concrete failure families. "
-            "Rule functions must be named rule_<anything> and have signature "
-            "rule_fn(A: frozenset, F_good: list[frozenset], x: int) -> frozenset."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "code": {"type": "string",
-                         "description": "Python source code defining one or more rule_* functions."},
-                "n_episodes": {"type": "integer", "default": 500,
-                               "description": "Number of random families to test on (default 500)."},
-            },
-            "required": ["code"],
-        },
-    },
-    {
-        "name": "check_family",
-        "description": (
-            "Check a specific union-closed family against a rule. "
-            "Returns per-element injectivity results and the first collision found. "
-            "Use this to deeply analyse a failure family returned by test_rule."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "family_json": {
-                    "type": "array",
-                    "items": {"type": "array", "items": {"type": "integer"}},
-                    "description": "Family as list of sorted sets, e.g. [[], [0], [1], [0,1]]",
+        "type": "function",
+        "function": {
+            "name": "test_rule",
+            "description": (
+                "Test a Python B-selection rule on random union-closed families. "
+                "Returns exact success rate and up to 5 concrete failure families. "
+                "Rule functions must be named rule_<anything> and have signature "
+                "rule_fn(A: frozenset, F_good: list[frozenset], x: int) -> frozenset."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string",
+                             "description": "Python source code defining one or more rule_* functions."},
+                    "n_episodes": {"type": "integer",
+                                   "description": "Number of random families to test on (default 500)."},
                 },
-                "code": {"type": "string",
-                         "description": "Python source code defining the rule_* function to test."},
+                "required": ["code"],
             },
-            "required": ["family_json", "code"],
         },
     },
     {
-        "name": "read_milestones",
-        "description": "Read the current milestone chain (M0–M6) with statuses and progress notes.",
-        "input_schema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "read_ideas",
-        "description": "Read the shared ideas scratchpad (known facts, open questions, prior results).",
-        "input_schema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "advance_milestone",
-        "description": (
-            "Update a milestone status and append a dated progress note. "
-            "Only call this when you have concrete evidence (e.g. a test_rule result "
-            "confirming 100% success, or a mathematical proof argument). "
-            "new_status: IN_PROGRESS | PROVED | BLOCKED"
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "milestone_id": {"type": "string", "description": "e.g. M2, M3, M4b"},
-                "new_status":   {"type": "string", "enum": ["IN_PROGRESS", "PROVED", "BLOCKED"]},
-                "note":         {"type": "string", "description": "Evidence or reason (1-2 sentences)."},
+        "type": "function",
+        "function": {
+            "name": "check_family",
+            "description": (
+                "Check a specific union-closed family against a rule. "
+                "Returns per-element injectivity results and the first collision found. "
+                "Use this to deeply analyse a failure family returned by test_rule."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "family_json": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "integer"}},
+                        "description": "Family as list of sorted sets, e.g. [[], [0], [1], [0,1]]",
+                    },
+                    "code": {"type": "string",
+                             "description": "Python source defining the rule_* function to test."},
+                },
+                "required": ["family_json", "code"],
             },
-            "required": ["milestone_id", "new_status", "note"],
         },
     },
     {
-        "name": "append_idea",
-        "description": "Save a finding to the shared ideas.md scratchpad for other agents to see.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "section": {"type": "string",
-                            "description": "Section name, e.g. 'New Rule Ideas', 'Counterexamples Found'"},
-                "content": {"type": "string", "description": "Markdown content to append."},
+        "type": "function",
+        "function": {
+            "name": "read_milestones",
+            "description": "Read the current milestone chain (M0–M6) with statuses and progress notes.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_ideas",
+            "description": "Read the shared ideas scratchpad (known facts, open questions, prior results).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "advance_milestone",
+            "description": (
+                "Update a milestone status and append a dated progress note. "
+                "Only call this when you have concrete evidence. "
+                "new_status: IN_PROGRESS | PROVED | BLOCKED"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "milestone_id": {"type": "string", "description": "e.g. M2, M3, M4b"},
+                    "new_status":   {"type": "string", "enum": ["IN_PROGRESS", "PROVED", "BLOCKED"]},
+                    "note":         {"type": "string", "description": "Evidence or reason (1-2 sentences)."},
+                },
+                "required": ["milestone_id", "new_status", "note"],
             },
-            "required": ["section", "content"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_idea",
+            "description": "Save a finding to ideas.md for other agents to see.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {"type": "string",
+                                "description": "Section name, e.g. 'New Rule Ideas'"},
+                    "content": {"type": "string", "description": "Markdown content to append."},
+                },
+                "required": ["section", "content"],
+            },
         },
     },
 ]
@@ -371,111 +387,167 @@ mathematical argument. A 100% rate on 500 episodes is necessary but not sufficie
 write out why the rule is injective before claiming PROVED."""
 
 
-# ── Main session loop ──────────────────────────────────────────────────────────
+# ── Main session loop (OpenAI-compatible: DeepSeek / local vLLM) ───────────────
 
-def run_session(model: str, max_turns: int, focus_milestone: str | None) -> None:
-    client = anthropic.Anthropic()
+def run_session(
+    model: str,
+    max_turns: int,
+    focus_milestone: str | None,
+    base_url: str,
+    api_key: str,
+) -> None:
+    from openai import OpenAI
+    client = OpenAI(api_key=api_key, base_url=base_url)
 
-    initial = "Start by reading the current milestones and ideas, then work on the lowest open milestone."
+    initial = (
+        "Start by reading the current milestones and ideas, "
+        "then work on the lowest open milestone."
+    )
     if focus_milestone:
-        initial = f"Focus specifically on milestone {focus_milestone}. Read milestones first, then work on it."
+        initial = (
+            f"Focus on milestone {focus_milestone}. "
+            "Read milestones first, then work on it."
+        )
 
-    messages: list[dict] = [{"role": "user", "content": initial}]
+    messages: list[dict] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user",   "content": initial},
+    ]
     turn = 0
 
     print(f"\n{'='*60}")
-    print(f"Frankl Proof Search — Claude Tool-Use Harness")
-    print(f"Model: {model}  |  Max turns: {max_turns}")
+    print(f"Frankl Proof Search — DeepSeek Tool-Use Harness")
+    print(f"Model: {model}  |  Endpoint: {base_url}  |  Max turns: {max_turns}")
     print(f"{'='*60}\n")
 
     while turn < max_turns:
         turn += 1
         print(f"\n--- Turn {turn}/{max_turns} ---")
 
-        response = client.messages.create(
+        response = client.chat.completions.create(
             model=model,
-            max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
             messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            max_tokens=4096,
         )
 
-        # Add assistant response to history
-        messages.append({"role": "assistant", "content": response.content})
+        msg = response.choices[0].message
+        # Add raw assistant message to history
+        messages.append(msg.to_dict() if hasattr(msg, "to_dict") else {
+            "role": "assistant",
+            "content": msg.content,
+            "tool_calls": [tc.model_dump() for tc in (msg.tool_calls or [])],
+        })
 
-        # Check stop reason
-        if response.stop_reason == "end_turn":
-            # Extract final text
-            for block in response.content:
-                if hasattr(block, "text"):
-                    print(f"\n[Claude] {block.text}")
-            print("\n[Session complete — Claude ended turn naturally]")
+        finish = response.choices[0].finish_reason
+
+        # No tool calls — model is done
+        if not msg.tool_calls:
+            if msg.content:
+                print(f"\n[DeepSeek] {msg.content}")
+            print("\n[Session complete]")
             break
 
-        if response.stop_reason != "tool_use":
-            print(f"[Unexpected stop_reason: {response.stop_reason}]")
-            break
+        # Execute each tool call and feed results back
+        for tc in msg.tool_calls:
+            fn_name = tc.function.name
+            try:
+                fn_args = json.loads(tc.function.arguments)
+            except json.JSONDecodeError:
+                fn_args = {}
 
-        # Process tool calls
-        tool_results = []
-        for block in response.content:
-            if hasattr(block, "text"):
-                print(f"[Claude] {block.text}")
-            if block.type == "tool_use":
-                print(f"\n[Tool] {block.name}({json.dumps({k: str(v)[:120] for k, v in block.input.items()})})")
-                result = dispatch_tool(block.name, block.input)
-                result_str = json.dumps(result, indent=2) if not isinstance(result, str) else result
-                print(f"[Result] {result_str[:300]}{'...' if len(result_str) > 300 else ''}")
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": result_str,
-                })
+            print(f"\n[Tool] {fn_name}({json.dumps({k: str(v)[:100] for k, v in fn_args.items()})})")
+            result = dispatch_tool(fn_name, fn_args)
+            result_str = json.dumps(result, indent=2) if not isinstance(result, str) else result
+            print(f"[Result] {result_str[:400]}{'...' if len(result_str) > 400 else ''}")
 
-        messages.append({"role": "user", "content": tool_results})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": result_str,
+            })
 
     else:
         print(f"\n[Reached max_turns={max_turns}]")
 
-    # Save session transcript
+    # Save transcript
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    transcript_file = RESULTS / f"session_{ts}.json"
-    with open(transcript_file, "w") as f:
-        json.dump({"model": model, "turns": turn, "messages": [
-            {"role": m["role"],
-             "content": m["content"] if isinstance(m["content"], str)
-                        else [{"type": getattr(b, "type", "text"),
-                               "text": getattr(b, "text", str(b))} for b in m["content"]]
-                        if hasattr(m["content"], "__iter__") and not isinstance(m["content"], str)
-                        else str(m["content"])}
-            for m in messages
-        ]}, f, indent=2)
-    print(f"\nSession saved to {transcript_file}")
+    out = RESULTS / f"session_{ts}.json"
+    with open(out, "w") as f:
+        json.dump({"model": model, "base_url": base_url, "turns": turn,
+                   "messages": messages}, f, indent=2, default=str)
+    print(f"\nSession saved to {out}")
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
+DEFAULT_ENDPOINTS = {
+    "deepseek":  "https://api.deepseek.com/v1",
+    "ollama":    "http://localhost:11434/v1",   # Ollama's OpenAI-compat endpoint
+    "vllm":      "http://localhost:8000/v1",    # vLLM default
+}
+
+DEFAULT_MODELS = {
+    "deepseek":  "deepseek-reasoner",           # DeepSeek-R1 (best for math)
+    "ollama":    "deepseek-r1:8b",
+    "vllm":      "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+}
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Claude tool-use harness for Frankl proof search.")
-    parser.add_argument("--model",     default="claude-opus-4-6",
-                        help="Claude model to use (default: claude-opus-4-6)")
+    parser = argparse.ArgumentParser(
+        description="DeepSeek/Ollama tool-use harness for Frankl proof search.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""
+        Examples:
+          # DeepSeek hosted API (cheapest for strong reasoning)
+          export DEEPSEEK_API_KEY=sk-...
+          python3 harness.py --backend deepseek
+
+          # Local Ollama (free, needs `ollama pull deepseek-r1:8b` first)
+          python3 harness.py --backend ollama
+
+          # Local vLLM on GPU cluster
+          python3 harness.py --backend vllm --model deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+
+          # Focus on a milestone, run 3 sessions back-to-back
+          python3 harness.py --backend deepseek --milestone M3 --sessions 3
+        """),
+    )
+    parser.add_argument("--backend",   choices=["deepseek", "ollama", "vllm"], default="deepseek",
+                        help="Which backend to use (default: deepseek)")
+    parser.add_argument("--model",     default=None,
+                        help="Override model name")
+    parser.add_argument("--base-url",  default=None,
+                        help="Override API base URL")
     parser.add_argument("--turns",     type=int, default=30,
                         help="Max turns per session (default: 30)")
     parser.add_argument("--milestone", default=None,
                         help="Focus on a specific milestone, e.g. M3")
     parser.add_argument("--sessions",  type=int, default=1,
-                        help="Number of sequential sessions to run (default: 1)")
+                        help="Number of sequential sessions (default: 1)")
     args = parser.parse_args()
 
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print("ERROR: ANTHROPIC_API_KEY not set.")
-        print("  export ANTHROPIC_API_KEY='sk-ant-...'")
-        sys.exit(1)
+    base_url = args.base_url or DEFAULT_ENDPOINTS[args.backend]
+    model    = args.model    or DEFAULT_MODELS[args.backend]
+
+    # Resolve API key
+    if args.backend == "deepseek":
+        api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+        if not api_key:
+            print("ERROR: DEEPSEEK_API_KEY not set.")
+            print("  Get a key at https://platform.deepseek.com/")
+            print("  export DEEPSEEK_API_KEY='sk-...'")
+            sys.exit(1)
+    else:
+        # Ollama / vLLM don't need a real key
+        api_key = os.environ.get("OPENAI_API_KEY", "ollama")
 
     for i in range(args.sessions):
         if args.sessions > 1:
             print(f"\n{'#'*60}\nSession {i+1}/{args.sessions}\n{'#'*60}")
-        run_session(args.model, args.turns, args.milestone)
+        run_session(model, args.turns, args.milestone, base_url, api_key)
         if i < args.sessions - 1:
             time.sleep(2)
 

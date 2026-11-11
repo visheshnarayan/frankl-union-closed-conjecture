@@ -163,7 +163,8 @@ families on $\{1,2\}$.
 
 \textbf{Small families.}
 The conjecture is verified for $\#\F \le 50$ by exhaustive methods
-\cite{bruhn2015}.
+\cite{bruhn2015}, and for ground sets of size $n \le 12$ by
+computer enumeration~\cite{bosnjak2008}.
 
 \subsection{Density bounds}
 
@@ -234,19 +235,29 @@ achieving $|\F \cap \U| \ge \frac{1}{2}|\U|$,
 at least one is a star --- which is precisely the content of the conjecture.
 The two statements are therefore equivalent, not one strictly easier.
 
-\textbf{Averaging is insufficient.}
-The conjecture asserts existence of one good element, not that the average
-element is good.
-Since the average frequency can be well below $\frac{1}{2}|\F|$,
-any proof must somehow exploit the \emph{structure} of union-closure
-to find the exceptional element, rather than merely counting.
-Attempts to define a natural probability distribution on $[n]$ via entropy
-or correlation arguments (Gowers \cite{gowers2016}) have not yet succeeded.
+\textbf{The entropy method is exhausted.}
+The most significant recent progress came from Gilmer~\cite{gilmer2022}, who
+in 2022 gave the first constant lower bound using an information-theoretic
+argument: drawing two independent uniform random members $A, B \in \F$
+and exploiting the entropy inequality $H(A \cup B) \le H(A) + H(B)$.
+Alweiss, Huang, and Sellke~\cite{alweiss2022} quickly improved this to
+$(3-\sqrt{5})/2 \approx 0.382$, and further refinements
+(Chase--Lovett~\cite{chase2022}; Cambie~\cite{cambie2023}) pushed
+it slightly higher.
+However, Jiang~\cite{jiang2026} and independently Costa--Sadhu~\cite{costa2026}
+proved in 2026 that the \emph{exact ceiling} of this family of methods is
+$C^* \approx 0.38289$.
+No entropy-based argument can reach $\tfrac{1}{2}$ --- a fundamentally
+different idea is required for the last $\approx 11.7\%$.
+Separately, Wang~\cite{wang2026} showed that a natural weighted
+generalization of the conjecture (due to Gowers) is \emph{false},
+ruling out an entire class of measure-theoretic proof strategies.
 
 Together, these obstructions suggest that a proof will likely require a
-genuinely new structural insight into union-closed families --- one that
-simultaneously identifies a good element and exploits union-closure in a
-non-local way.
+genuinely new structural insight --- one that simultaneously identifies a
+good element and exploits union-closure in a non-local way.
+The injection paradigm explored computationally in Section~\ref{sec:comp-rl}
+is one of the few remaining structural approaches not yet ruled out.
 
 % ---------------------------------------------------------------
 \section{Approaches and Ideas Explored}
@@ -559,6 +570,56 @@ Combinatorics, Probability and Computing \textbf{12}, pp.~89--93 (2003).
 P.~W\'{o}jcik,
 \textit{Union-closed families of sets},
 Discrete Mathematics \textbf{199}, pp.~173--182 (1999).
+
+\bibitem{gilmer2022}
+J.~Gilmer,
+\textit{A constant lower bound for the union-closed sets conjecture},
+arXiv:2211.11689 (2022).
+
+\bibitem{alweiss2022}
+R.~Alweiss, S.~Huang, and M.~Sellke,
+\textit{Improved lower bound for Frankl's union-closed sets conjecture},
+Electronic Journal of Combinatorics \textbf{31}(3), P3.5 (2024).
+
+\bibitem{chase2022}
+Z.~Chase and S.~Lovett,
+\textit{Approximate union closed conjecture},
+arXiv:2211.11504 (2022).
+
+\bibitem{cambie2023}
+S.~Cambie,
+\textit{Progress on the union-closed conjecture and offsprings in winter 2022--2023},
+Nieuw Archief voor Wiskunde, arXiv:2306.12351 (2023).
+
+\bibitem{jiang2026}
+X.~Jiang,
+\textit{Entropy bounds and global couplings for union-closed families},
+arXiv:2609.08291 (2026).
+
+\bibitem{costa2026}
+I.~Costa and S.~Sadhu,
+\textit{Beyond Liu's 0.382709 threshold for the union-closed sets conjecture},
+arXiv:2610.02295 (2026).
+
+\bibitem{frankl2026}
+P.~Frankl,
+\textit{Frankl's conjecture at height four and the structure of height-five counterexamples},
+arXiv:2608.25147 (2026).
+
+\bibitem{wang2026}
+S.~Wang,
+\textit{The weighted union-set conjecture is false},
+arXiv:2609.25101 (2026).
+
+\bibitem{bosnjak2008}
+I.~Bo\v{s}njak and P.~Markovi\'{c},
+\textit{The 11-element case of Frankl's conjecture},
+Electronic Journal of Combinatorics \textbf{15}, R88 (2008).
+
+\bibitem{czedli2019}
+G.~Cz\'{e}dli, \'{A}.~Szab\'{o}, et al.,
+\textit{Fully automatic, verified classification of all FC(6) families},
+arXiv:1902.08765 (2019).
 
 \end{thebibliography}
 

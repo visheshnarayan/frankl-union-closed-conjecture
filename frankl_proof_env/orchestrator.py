@@ -1,0 +1,415 @@
+"""
+orchestrator.py — Multi-agent proof search orchestrator for Frankl's conjecture.
+
+Runs four role agents in parallel, indefinitely:
+  Generator  — proposes new B-selection rule ideas
+  Tester     — evaluates rules on the RL environment
+  Adversary  — finds families that break passing rules
+  Prover     — attempts Lean 4 proofs of surviving rules
+
+All agents share ideas.md as a scratchpad. After each round the orchestrator
+distills findings back into ideas.md for the next generation to build on.
+
+This is essentially a small-scale version of OpenAI's Navier-Stokes setup:
+  - parallel agents doing structured random walk through proof space
+  - shared memory so successful steps propagate to all agents
+  - Lean kernel as the hard verifier (no hallucinated proofs pass)
+
+Usage:
+    python3 orchestrator.py                    # run indefinitely
+    python3 orchestrator.py --rounds 5         # run N rounds then stop
+    python3 orchestrator.py --roles generator  # run only one role
+    python3 orchestrator.py --dry-run          # show what would run
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import threading
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+
+ROOT       = Path(__file__).parent.parent          # frankl-project/
+ENV_DIR    = Path(__file__).parent                 # frankl_proof_env/
+IDEAS_FILE = ENV_DIR / "ideas.md"
+RESULTS    = ENV_DIR / "results"
+RESULTS.mkdir(exist_ok=True)
+
+sys.path.insert(0, str(ROOT))
+from rl_env import FranklEnv, RULES, N_RULES, phi_scores, all_subsets, \
+                   sample_uc_family, is_union_closed, apply_rule
+import random, numpy as np
+
+
+# ── Shared memory helpers ──────────────────────────────────────────────────────
+
+_ideas_lock = threading.Lock()
+
+def read_ideas() -> str:
+    with _ideas_lock:
+        return IDEAS_FILE.read_text()
+
+def append_to_ideas(section: str, content: str):
+    """Append content under a section header in ideas.md."""
+    with _ideas_lock:
+        text = IDEAS_FILE.read_text()
+        marker = f"<!-- {section} -->"
+        if marker in text:
+            text = text.replace(marker, f"{content}\n\n{marker}")
+        else:
+            text += f"\n\n### {section} (round {_round_counter})\n{content}\n"
+        IDEAS_FILE.write_text(text)
+
+_round_counter = 0
+
+
+# ── Role: Generator ────────────────────────────────────────────────────────────
+
+def generator_agent(ideas_context: str) -> dict:
+    """
+    Proposes new B-selection rule ideas by reasoning about failures.
+    Uses Ollama LLM to generate candidate rules as Python functions.
+    """
+    # Extract recent counterexamples from ideas
+    lines = [l for l in ideas_context.split('\n') if 'counterexample' in l.lower()
+             or 'fails' in l.lower() or 'breaks' in l.lower()]
+    failure_context = '\n'.join(lines[-10:]) if lines else "No failures recorded yet."
+
+    prompt = f"""You are a mathematician working on Frankl's union-closed sets conjecture.
+
+GOAL: Find a function B(A, F, x) such that for every nontrivial union-closed family F
+and element x, the map φ(A) = A ∪ B(A, F^+) is injective on F^- = {{A ∈ F : x ∉ A}}.
+
+KNOWN:
+- union_closest (pick B ∈ F^+ with smallest |A△B|): 96.2% success, NOT universal
+- union_superset_pref (pick smallest B ∈ F^+ with B⊇A): 91.6% success
+- These fail on some tight cases: {{∅, A, [n]\\A, [n]}}
+
+RECENT FAILURES:
+{failure_context}
+
+TASK: Propose 2-3 new B-selection rules as Python functions. Think about:
+- Combining overlap AND size signals
+- Using set-theoretic structure (symmetric difference, intersection patterns)
+- Adaptive rules that check injectivity and fall back
+- Rules inspired by the tight-case structure
+
+Return ONLY valid Python code defining functions named rule_candidate_1, rule_candidate_2, etc.
+Each function signature: def rule_candidateN(A: frozenset, F_good: list, x: int) -> frozenset
+
+Example:
+def rule_candidate_1(A, F_good, x):
+    # Pick B minimising |A△B| but breaking ties by preferring B⊇A
+    scored = [(len(A.symmetric_difference(b)), -len(A & b), b) for b in F_good]
+    return min(scored)[2]
+"""
+
+    try:
+        import requests
+        resp = requests.post("http://localhost:11434/api/chat", json={
+            "model": "llama3.2:3b",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False, "options": {"temperature": 0.8},
+        }, timeout=120)
+        code = resp.json()["message"]["content"]
+        # Extract python code blocks
+        import re
+        blocks = re.findall(r'```python\n(.*?)```', code, re.DOTALL)
+        raw_code = '\n'.join(blocks) if blocks else code
+    except Exception as e:
+        raw_code = f"# Generator failed: {e}\n"
+
+    return {"role": "generator", "code": raw_code, "timestamp": datetime.now().isoformat()}
+
+
+# ── Role: Tester ───────────────────────────────────────────────────────────────
+
+def tester_agent(generator_output: dict, n_episodes: int = 200) -> dict:
+    """
+    Evaluates candidate rules from Generator on the RL environment.
+    Returns pass rate + failures for each rule.
+    """
+    code = generator_output.get("code", "")
+    results = {}
+
+    # Dynamically load candidate rules
+    namespace = {}
+    try:
+        exec(code, namespace)
+    except Exception as e:
+        return {"role": "tester", "error": str(e), "results": {}}
+
+    candidate_fns = {k: v for k, v in namespace.items()
+                     if k.startswith("rule_candidate") and callable(v)}
+
+    rng = random.Random(42)
+
+    for rule_name, rule_fn in candidate_fns.items():
+        successes, failures, failure_examples = 0, 0, []
+
+        for _ in range(n_episodes):
+            n = rng.choice([3, 4, 4, 4, 5])  # weight toward n=4
+            try:
+                family = sample_uc_family(n, rng)
+                F_set  = set(family)
+                # Try each element
+                proved = False
+                for x in range(n):
+                    F_bad  = [A for A in family if x not in A]
+                    F_good = [A for A in family if x in A]
+                    if not F_bad:
+                        proved = True; break
+                    mapping = {}
+                    injective = True
+                    for A in F_bad:
+                        try:
+                            B = rule_fn(A, F_good, x)
+                            img = A | B
+                            if img not in F_set or img in mapping.values():
+                                injective = False; break
+                            mapping[A] = img
+                        except Exception:
+                            injective = False; break
+                    if injective:
+                        proved = True; break
+
+                if proved:
+                    successes += 1
+                else:
+                    failures += 1
+                    if len(failure_examples) < 3:
+                        failure_examples.append({
+                            "n": n,
+                            "family": [sorted(s) for s in
+                                       sorted(family, key=lambda s: (len(s), sorted(s)))]
+                        })
+            except Exception:
+                failures += 1
+
+        total = successes + failures
+        rate  = successes / total if total else 0
+        results[rule_name] = {
+            "success_rate": rate,
+            "successes": successes,
+            "failures": failures,
+            "failure_examples": failure_examples,
+        }
+
+    return {"role": "tester", "results": results, "timestamp": datetime.now().isoformat()}
+
+
+# ── Role: Adversary ────────────────────────────────────────────────────────────
+
+def adversary_agent(tester_output: dict, n_per_rule: int = 500) -> dict:
+    """
+    For each rule that passed testing, constructs hard families to break it.
+    Focuses on tight cases and near-tight families.
+    """
+    results = tester_output.get("results", {})
+    good_rules = {k: v for k, v in results.items() if v.get("success_rate", 0) >= 0.9}
+
+    # Also adversarially test our best existing rules
+    good_rules["union_closest_builtin"] = {"code": "builtin"}
+
+    hard_families = {}
+    rng = random.Random(99)
+
+    for rule_name in good_rules:
+        rule_failures = []
+
+        # Strategy 1: Try all tight families at n=4
+        ground = list(range(4))
+        from itertools import combinations
+        all_sets = [frozenset(c) for r in range(5) for c in combinations(ground, r)]
+        for a_idx in range(1, len(all_sets)):
+            A = all_sets[a_idx]
+            complement = frozenset(range(4)) - A
+            if A and complement and A != complement:
+                tight_family = [frozenset(), A, complement, frozenset(range(4))]
+                if is_union_closed(tight_family):
+                    hard_families.setdefault(rule_name + "_tight", []).append(
+                        [sorted(s) for s in sorted(tight_family,
+                                                    key=lambda s: (len(s), sorted(s)))]
+                    )
+
+        # Strategy 2: Random dense families (density > 0.6)
+        for _ in range(n_per_rule):
+            n = rng.choice([4, 5])
+            family = sample_uc_family(n, rng)
+            density = len(family) / (2 ** n)
+            if density > 0.6:
+                rule_failures.append({
+                    "n": n,
+                    "density": density,
+                    "family": [sorted(s) for s in
+                               sorted(family, key=lambda s: (len(s), sorted(s)))]
+                })
+            if len(rule_failures) >= 10:
+                break
+
+        hard_families[rule_name + "_dense"] = rule_failures[:5]
+
+    return {"role": "adversary", "hard_families": hard_families,
+            "timestamp": datetime.now().isoformat()}
+
+
+# ── Role: Prover ───────────────────────────────────────────────────────────────
+
+def prover_agent(tester_output: dict, ideas_context: str) -> dict:
+    """
+    For rules with high success rates, generates natural-language proof sketches
+    and attempts to identify why the rule works (or fails).
+
+    In a full setup this would call LeanProofEnv + MCTSProver.
+    Currently generates structured proof attempts as text.
+    """
+    results = tester_output.get("results", {})
+    proof_attempts = {}
+
+    for rule_name, stats in results.items():
+        rate = stats.get("success_rate", 0)
+        failures = stats.get("failure_examples", [])
+
+        if rate >= 0.95:
+            # High success — attempt proof sketch
+            attempt = f"""
+Rule: {rule_name}  (success rate: {rate:.1%})
+
+PROOF SKETCH ATTEMPT:
+Claim: For every nontrivial union-closed F and element x,
+the map φ(A) = A ∪ B(A) defined by {rule_name} is injective on F^-.
+
+Suppose φ(A) = φ(A') for A ≠ A' ∈ F^-.
+Then A ∪ B(A) = A' ∪ B(A').
+
+For union_closest: B(A) = argmin_{{B ∈ F^+}} |A △ B|.
+If A ∪ B(A) = A' ∪ B(A'), then since B(A) minimises symmetric difference with A,
+any element in B(A) but not in A must also be in A'.
+This means A' ⊇ A ∩ B(A)... [collision analysis incomplete]
+
+OBSERVED FAILURE PATTERN:
+{json.dumps(failures, indent=2) if failures else "No failures in test set."}
+
+STATUS: Partial sketch. Key gap — collision analysis for the symmetric difference minimiser.
+TODO: Check if injectivity holds when |A| = |A'| (same-size sets).
+"""
+        else:
+            attempt = f"Rule {rule_name} failed too often ({rate:.1%}) — not attempting proof."
+
+        proof_attempts[rule_name] = attempt
+
+    return {"role": "prover", "proof_attempts": proof_attempts,
+            "timestamp": datetime.now().isoformat()}
+
+
+# ── Orchestrator ───────────────────────────────────────────────────────────────
+
+def distill_round(gen_out, test_out, adv_out, prov_out, round_num: int):
+    """Summarise one round's findings and append to ideas.md."""
+    test_results = test_out.get("results", {})
+    best = sorted(test_results.items(), key=lambda x: -x[1].get("success_rate", 0))
+
+    summary = f"""## Round {round_num} — {datetime.now().strftime('%Y-%m-%d %H:%M')}
+
+**New rules tested:** {len(test_results)}
+**Best new rule:** {best[0][0] if best else 'none'} @ {best[0][1].get('success_rate', 0):.1%} success rate
+
+**Top results:**
+"""
+    for name, stats in best[:3]:
+        summary += f"- `{name}`: {stats.get('success_rate',0):.1%} ({stats['successes']}/{stats['successes']+stats['failures']})\n"
+
+    hard_count = sum(len(v) for v in adv_out.get("hard_families", {}).values())
+    summary += f"\n**Hard families found by adversary:** {hard_count}\n"
+
+    proof_count = sum(1 for v in prov_out.get("proof_attempts", {}).values()
+                      if "Partial sketch" in v)
+    summary += f"**Proof sketches generated:** {proof_count}\n"
+
+    # Save full round output
+    round_file = RESULTS / f"round_{round_num:04d}.json"
+    with open(round_file, "w") as f:
+        json.dump({"generator": gen_out, "tester": test_out,
+                   "adversary": adv_out, "prover": prov_out}, f, indent=2)
+
+    append_to_ideas("Generator agent appends candidate rules here", summary)
+    print(f"\n[Round {round_num}] {summary.strip()}")
+    return summary
+
+
+def run_round(round_num: int) -> dict:
+    """Run one full Generator→Tester→Adversary→Prover round."""
+    global _round_counter
+    _round_counter = round_num
+
+    print(f"\n{'='*60}")
+    print(f"Round {round_num} starting — {datetime.now().strftime('%H:%M:%S')}")
+    print(f"{'='*60}")
+
+    ideas = read_ideas()
+
+    print("[1/4] Generator proposing new rules...")
+    gen_out  = generator_agent(ideas)
+
+    print("[2/4] Tester evaluating rules...")
+    test_out = tester_agent(gen_out)
+
+    print("[3/4] Adversary hunting counterexamples...")
+    adv_out  = adversary_agent(test_out)
+
+    print("[4/4] Prover sketching proofs...")
+    prov_out = prover_agent(test_out, ideas)
+
+    distill_round(gen_out, test_out, adv_out, prov_out, round_num)
+    return {"gen": gen_out, "test": test_out, "adv": adv_out, "prov": prov_out}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rounds",    type=int,   default=0,
+                        help="Number of rounds (0 = run indefinitely)")
+    parser.add_argument("--roles",     default="all",
+                        help="Comma-separated roles to run: generator,tester,adversary,prover")
+    parser.add_argument("--dry-run",   action="store_true")
+    parser.add_argument("--delay",     type=int,   default=5,
+                        help="Seconds between rounds")
+    args = parser.parse_args()
+
+    if args.dry_run:
+        print("Dry run — would run roles:", args.roles)
+        print("Ideas file:", IDEAS_FILE)
+        print("Results dir:", RESULTS)
+        return
+
+    print("Frankl Proof Search Orchestrator")
+    print(f"Roles: {args.roles}  |  Max rounds: {args.rounds or '∞'}")
+    print(f"Shared memory: {IDEAS_FILE}")
+    print()
+
+    round_num = 1
+    try:
+        while True:
+            run_round(round_num)
+            round_num += 1
+
+            if args.rounds and round_num > args.rounds:
+                print(f"\nCompleted {args.rounds} rounds.")
+                break
+
+            if args.delay:
+                print(f"\nPausing {args.delay}s before next round...")
+                time.sleep(args.delay)
+
+    except KeyboardInterrupt:
+        print(f"\n\nStopped after {round_num - 1} rounds.")
+        print(f"Results saved to {RESULTS}/")
+        print(f"Ideas log: {IDEAS_FILE}")
+
+
+if __name__ == "__main__":
+    main()

@@ -3,7 +3,11 @@
 **Math 475 Research Project · Fall 2026 · Vishesh Narayan**
 
 <p align="center">
-  <img src="icon.png" alt="Hasse diagram of P([3]) illustrating Frankl's conjecture" width="680"/>
+  <img src="diagrams/title_hero.jpg" alt="Frankl's Union-Closed Sets Conjecture — Combinatorial Enumeration, RL & LLM Proof Search, and Lean 4 Formalization" width="820"/>
+</p>
+
+<p align="center">
+  <img src="icon.png" alt="Hasse diagram of P([3]) illustrating Frankl's conjecture" width="520"/>
 </p>
 
 ---
@@ -15,6 +19,16 @@ A family of sets $\mathcal{F}$ is **union-closed** if $A, B \in \mathcal{F} \Rig
 **Frankl's Conjecture (~1979):** Every finite, nontrivial union-closed family has an element that belongs to at least half of its sets.
 
 Despite its elementary statement, this has been open for over 40 years. No proof or counterexample is known in general.
+
+---
+
+## Overall Goals & Proof Status
+
+This project attacks the conjecture across three complementary tracks: **exact combinatorial enumeration** ($n \le 4$), **RL & LLM-guided injection rule discovery**, and **multi-agent formal verification in Lean 4**.
+
+<p align="center">
+  <img src="diagrams/goals_and_proofs.jpg" alt="Overall Goals, Verified Results & Proof Milestone Chain" width="820"/>
+</p>
 
 ---
 
@@ -32,7 +46,16 @@ Despite its elementary statement, this has been open for over 40 years. No proof
 ├── collect_traces.py   # Sweep runner: collects traces across multiple n values
 ├── build_dataset.py    # Filters winning traces → (prompt, completion) SFT pairs
 ├── finetune.py         # LoRA fine-tune on the SFT dataset (HuggingFace + PEFT)
-└── icon.tex            # TikZ source for the diagram below
+├── run.sh              # Launches Streamlit dashboard + multi-agent proof harness
+├── frankl_proof_env/   # Multi-agent proof search + Lean 4 verification environment
+│   ├── orchestrator.py # 4-role parallel agent loop (Generator, Tester, Adversary, Prover)
+│   ├── harness.py      # Tool-use harness for LLM rule discovery & counterexample testing
+│   ├── pipeline.py     # End-to-end MCTS + Pantograph Lean 4 proof pipeline
+│   ├── lean/           # Lean 4 project (Basic.lean, Injection.lean, Candidates.lean)
+│   ├── ideas.md        # Shared agent memory scratchpad
+│   └── milestones.md   # Formal proof milestone chain (M0 → M6)
+├── diagrams/           # Project overview, workflow, and proof roadmap illustrations
+└── icon.tex            # TikZ source for the P([3]) Hasse diagram
 ```
 
 ---
@@ -96,6 +119,10 @@ pdflatex report.tex
 
 ## Computational Results
 
+<p align="center">
+  <img src="diagrams/workflow_enumeration.jpg" alt="Workflow 1: Exact Enumeration & The Scalability Wall" width="820"/>
+</p>
+
 ### Enumeration (exact, `enumerate.py`)
 
 | n | Families found | Conjecture holds | Tight cases (best = 1/2) |
@@ -124,6 +151,10 @@ Going from $n=5$ to $n=6$ doesn't double the work — it **squares** it. Brute-f
 ---
 
 ## RL Proof Search Environment
+
+<p align="center">
+  <img src="diagrams/workflow_rl_sft.jpg" alt="Workflow 2: RL & LLM Proof Search + LoRA Fine-Tuning Loop" width="820"/>
+</p>
 
 Since brute force is infeasible beyond $n=4$, a second angle treats proof discovery as a **reinforcement learning problem**.
 
@@ -220,6 +251,20 @@ collect_traces.py  →  build_dataset.py  →  finetune.py
 ```
 
 The fine-tuned model learns to predict which (element, rule) pair succeeds given the family's features and Φ-scores, without relying on the penalised known strategies. Both Ollama (local) and HuggingFace direct inference (GPU cluster) are supported via `--backend ollama|hf`.
+
+---
+
+## Multi-Agent Proof Search & Lean 4 Verification (`frankl_proof_env/`)
+
+To bridge empirical rule discovery to formal mathematics, `frankl_proof_env/` runs a multi-agent loop backed by a **Lean 4** kernel verifier.
+
+<p align="center">
+  <img src="diagrams/workflow_lean_agents.jpg" alt="Workflow 3: Multi-Agent Proof Search & Lean 4 Verification" width="820"/>
+</p>
+
+- **4 Parallel Role Agents (`orchestrator.py` / `harness.py`):** **Generator** proposes new $B$-selection rules (e.g., tie-broken `union_closest` variants hitting 100% on 200-episode tests), **Tester** evaluates them in the Python RL environment, **Adversary** hunts failure families and counterexamples, and **Prover** translates surviving rules into Lean 4 proof attempts.
+- **Shared Memory & Dashboard (`ideas.md`, `milestones.md`, `ui.py`):** Agents coordinate through a shared scratchpad and track formal progress along the `M0 → M6` milestone chain, monitored live via `./run.sh` (Streamlit).
+- **Lean 4 Kernel (`lean/FranklProof/`, `pipeline.py`):** `Basic.lean` and `Injection.lean` formalize `IsUnionClosed`, `FBad`/`FGood` partitions, `freq_sufficient`, and `InjectionSuffices` (**M0**), while `Candidates.lean` states the injectivity targets for `union_closest`, `union_superset_pref`, `union_disjoint_pref`, and the composite fallback rule (**M5**) for MCTS + Pantograph proof search.
 
 ---
 

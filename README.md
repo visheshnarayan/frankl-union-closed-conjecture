@@ -3,7 +3,7 @@
 **Math 475 Research Project · Fall 2026 · Vishesh Narayan**
 
 <p align="center">
-  <img src="diagrams/title_hero.jpg" alt="Frankl's Union-Closed Sets Conjecture — Enumeration, RL Proof Search, and Lean 4 Verification" width="820"/>
+  <img src="diagrams/hero.jpg" alt="Frankl's Union-Closed Sets Conjecture — Enumeration, RL Proof Search, and Lean 4 Verification" width="820"/>
 </p>
 
 ---
